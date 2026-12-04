@@ -20,12 +20,14 @@ real Redfish calls, real agent lookup/heartbeat/deploy-step traffic, real
 | Max available-state BMH count | How many BMHs can sit at `Available` before signs of instability | cumulative ramp (`loadRampConfig`) |
 | Max provisioned-state BMH count (normal mode) | Same, but at `Provisioned` via a real Fake IPA deploy of a normal image | cumulative ramp |
 | Max provisioned-state BMH count (live-ISO mode) | Same, but deployed via live-ISO instead of a normal image | cumulative ramp |
+| Max concurrent provisioning count | How many BMHs can provision *at the same time* before the retry rate hits a threshold | fresh-batch ramp per scale point |
+| Provisioning time vs. concurrent host count | `Status.OperationHistory.Provision` duration distribution at each concurrency level, for plotting | fresh-batch ramp per scale point |
 
 Every round of every test above samples Ironic's own process memory (cgroup
 `memory.current`/`memory.usage_in_bytes`) and logs it alongside the host count,
 measuring Ironic memory vs. node count.
 
-### The cumulative ramp
+### The two ramp styles
 
 - **Cumulative ramp** (`runCumulativeStateRamp`, used by the available-state
   test and both provisioned-state tests): the population of BMHs keeps
@@ -36,10 +38,16 @@ measuring Ironic memory vs. node count.
   `SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER`× the first round's baseline, or
   a round times out outright. The result is the last round's count that
   stayed clean.
+- **Fresh-batch ramp** (`runConcurrentProvisioningRound`, used by the
+  concurrent-provisioning and provisioning-time tests): each scale point
+  creates a brand new batch, measures it, and deletes it before trying the
+  next (larger) scale — this matches "how many **at the same time**", not a
+  standing count. Retry rate is the fraction of the batch with
+  `Status.ErrorCount > 0` (BMO's own retry/backoff counter).
 
-The ramp has a hard `SCALABILITY_FAKEIPA_RAMP_MAX` safety cap so a
-misconfigured threshold can't run forever, and every round is logged as a
-JSON line for extraction.
+Both ramps have a hard `SCALABILITY_FAKEIPA_RAMP_MAX` safety cap so a
+misconfigured threshold can't run forever, and both are logged as JSON lines
+per round/scale point for extraction.
 
 ## Prerequisites
 
@@ -83,8 +91,8 @@ run a single test - straight to `make test-e2e`.
 
 Each run gets its own folder, `${ARTIFACTS}/${RUN_NAME}`, holding the test
 log (`${RUN_NAME}.log`) and everything the suite collects: the BMO and Ironic
-container logs (`logs/`), the namespace events (`resources/`), and the junit
-report. `ARTIFACTS` defaults to the Makefile's
+container logs (`logs/`), the namespace events (`resources/`), the junit
+report, and the provisioning-time plot. `ARTIFACTS` defaults to the Makefile's
 `test/e2e/_artifacts` and `RUN_NAME` to a UTC timestamp; set them to label a
 run or keep results elsewhere:
 
@@ -162,7 +170,7 @@ default). Two settings make this work with Fake IPA:
 
 ### Ramp tests
 
-One shared set of knobs drives all three specs (`loadRampConfig`). Run specs
+One shared set of knobs drives all five specs (`loadRampConfig`). Run specs
 individually with `GINKGO_FOCUS` if one needs different tuning than
 another:
 
@@ -172,7 +180,8 @@ another:
 | `SCALABILITY_FAKEIPA_RAMP_STEP` | 5 | How much to grow by each round |
 | `SCALABILITY_FAKEIPA_RAMP_MAX` | 25 | Hard safety cap - stop regardless of degradation |
 | `SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT` | 15m | Per-round timeout; a round timing out counts as degradation |
-| `SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER` | 2.0 | Round time vs. baseline multiplier that counts as degradation |
+| `SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER` | 2.0 | Cumulative-ramp and plot tests: round time vs. baseline multiplier that counts as degradation |
+| `SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD` | 0.05 | Fresh-batch ramp tests: retry rate (fraction) that counts as degradation |
 
 **The fake-systems pool must be at least `SCALABILITY_FAKEIPA_RAMP_MAX`
 large** - run `hack/fakeipa-lab-up.sh <N>` with a big enough `N` before any

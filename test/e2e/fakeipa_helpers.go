@@ -156,7 +156,8 @@ func newFakeIPABMH(ctx context.Context, cl client.Client, namespace, hostName st
 // before deleting the per-host credential secrets concurrently. In this way,
 // BMO/Ironic can process every host's finalizer clearing concurrently instead
 // of being serialized by the test's own one-at-a-time waiting. Used by every
-// FakeIPA scalability test's cleanup (AfterEach).
+// FakeIPA scalability test's cleanup (AfterEach, and each concurrent-round's
+// end-of-round teardown).
 //
 // It returns an error if deletion of every BMH can't be confirmed within
 // timeout - an expected outcome once the degradation tests push Ironic past

@@ -21,44 +21,51 @@ import (
 // different env var values if one needs a different step/threshold than
 // another.
 const (
-	envRampStartScale     = "SCALABILITY_FAKEIPA_RAMP_START"
-	envRampStepScale      = "SCALABILITY_FAKEIPA_RAMP_STEP"
-	envRampMaxScale       = "SCALABILITY_FAKEIPA_RAMP_MAX"
-	envRampRoundTimeout   = "SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT"
-	envRampTimeMultiplier = "SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER"
+	envRampStartScale         = "SCALABILITY_FAKEIPA_RAMP_START"
+	envRampStepScale          = "SCALABILITY_FAKEIPA_RAMP_STEP"
+	envRampMaxScale           = "SCALABILITY_FAKEIPA_RAMP_MAX"
+	envRampRoundTimeout       = "SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT"
+	envRampTimeMultiplier     = "SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER"
+	envRampRetryRateThreshold = "SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD"
 
-	defaultRampStart          = 5
-	defaultRampStep           = 5
-	defaultRampMax            = 25
-	defaultRampRoundTimeout   = 15 * time.Minute
-	defaultRampTimeMultiplier = 2.0
+	defaultRampStart              = 5
+	defaultRampStep               = 5
+	defaultRampMax                = 25
+	defaultRampRoundTimeout       = 15 * time.Minute
+	defaultRampTimeMultiplier     = 2.0
+	defaultRampRetryRateThreshold = 0.05
 )
 
 // rampConfig holds the shared tuning knobs for every degradation ramp.
 type rampConfig struct {
-	start          int
-	step           int
-	maxScale       int
-	roundTimeout   time.Duration
-	timeMultiplier float64
+	start              int
+	step               int
+	maxScale           int
+	roundTimeout       time.Duration
+	timeMultiplier     float64
+	retryRateThreshold float64
 }
 
 func loadRampConfig() rampConfig {
 	return rampConfig{
-		start:          getEnvIntFakeIPA(envRampStartScale, defaultRampStart),
-		step:           getEnvIntFakeIPA(envRampStepScale, defaultRampStep),
-		maxScale:       getEnvIntFakeIPA(envRampMaxScale, defaultRampMax),
-		roundTimeout:   getEnvDurationFakeIPA(envRampRoundTimeout, defaultRampRoundTimeout),
-		timeMultiplier: getEnvFloatFakeIPA(envRampTimeMultiplier, defaultRampTimeMultiplier),
+		start:              getEnvIntFakeIPA(envRampStartScale, defaultRampStart),
+		step:               getEnvIntFakeIPA(envRampStepScale, defaultRampStep),
+		maxScale:           getEnvIntFakeIPA(envRampMaxScale, defaultRampMax),
+		roundTimeout:       getEnvDurationFakeIPA(envRampRoundTimeout, defaultRampRoundTimeout),
+		timeMultiplier:     getEnvFloatFakeIPA(envRampTimeMultiplier, defaultRampTimeMultiplier),
+		retryRateThreshold: getEnvFloatFakeIPA(envRampRetryRateThreshold, defaultRampRetryRateThreshold),
 	}
 }
 
 // bmhStatusSnapshot is a point-in-time read of the fields the ramps need from
-// a BareMetalHost: current state and error.
+// a BareMetalHost: current state, BMO's own retry/error counters, and
+// Ironic/BMO's recorded provisioning duration.
 type bmhStatusSnapshot struct {
-	Name      string
-	State     metal3api.ProvisioningState
-	ErrorType metal3api.ErrorType
+	Name              string
+	State             metal3api.ProvisioningState
+	ErrorType         metal3api.ErrorType
+	ErrorCount        int
+	ProvisionDuration time.Duration
 }
 
 // fetchBMHStatuses reads every BMH in namespace with a single List call
@@ -86,9 +93,11 @@ func fetchBMHStatuses(ctx context.Context, cl client.Client, namespace string, n
 			continue
 		}
 		snapshots = append(snapshots, bmhStatusSnapshot{
-			Name:      current.Name,
-			State:     current.Status.Provisioning.State,
-			ErrorType: current.Status.ErrorType,
+			Name:              current.Name,
+			State:             current.Status.Provisioning.State,
+			ErrorType:         current.Status.ErrorType,
+			ErrorCount:        current.Status.ErrorCount,
+			ProvisionDuration: current.Status.OperationHistory.Provision.Duration(),
 		})
 	}
 	return snapshots
@@ -119,6 +128,20 @@ func waitForHostsReachState(ctx context.Context, cl client.Client, namespace str
 		}
 		time.Sleep(statusPollInterval)
 	}
+}
+
+func avgMaxDuration(durations []time.Duration) (avg, maxDuration time.Duration) {
+	if len(durations) == 0 {
+		return 0, 0
+	}
+	var total time.Duration
+	for _, d := range durations {
+		total += d
+		if d > maxDuration {
+			maxDuration = d
+		}
+	}
+	return total / time.Duration(len(durations)), maxDuration
 }
 
 // cumulativeRampResult summarizes a standing-population ramp.
@@ -217,4 +240,105 @@ func runCumulativeStateRamp(ctx context.Context, clusterProxy framework.ClusterP
 			return cumulativeRampResult{Mode: mode, MaxCleanScale: total - batchSize, DegradedAtScale: total, DegradationReason: reason}
 		}
 	}
+}
+
+// percentMultiplier converts a 0-1 fraction (e.g. retryRate) to a percentage
+// for logging.
+const percentMultiplier = 100
+
+// concurrentRoundResult is one scale point's measurement for a fresh-batch
+// concurrent provisioning round.
+type concurrentRoundResult struct {
+	Scale                   int     `json:"scale"`
+	BatchDurationSec        float64 `json:"batchDurationSec"`
+	RetryRate               float64 `json:"retryRate"`
+	HostsWithRetries        int     `json:"hostsWithRetries"`
+	AvgProvisionDurationSec float64 `json:"avgProvisionDurationSec"`
+	MaxProvisionDurationSec float64 `json:"maxProvisionDurationSec"`
+	IronicMemoryMB          float64 `json:"ironicMemoryMb,omitempty"`
+	TimedOut                bool    `json:"timedOut"`
+}
+
+// runConcurrentProvisioningRound measures one scale point: create BMHs that all
+// provision at once, measure BMO's retry counter (Status.ErrorCount) and
+// Ironic/BMO's own recorded per-host provisioning duration
+// (Status.OperationHistory.Provision), then clean the batch up before
+// returning - unlike the cumulative ramp, "at the same time" is the variable
+// under test here, not a standing count.
+func runConcurrentProvisioningRound(ctx context.Context, clusterProxy framework.ClusterProxy, e2eConfig *Config, mode, namespace string, lab *fakeIPALab, imageSpec *metal3api.Image, scale int, roundTimeout time.Duration, createdBMHs *[]metal3api.BareMetalHost) concurrentRoundResult {
+	cl := clusterProxy.GetClient()
+	systems := lab.Systems()
+	Expect(len(systems)).To(BeNumerically(">=", scale),
+		"Fake IPA lab only has %d fake systems; run hack/fakeipa-lab-up.sh with at least %d before this round", len(systems), scale)
+
+	By(fmt.Sprintf("[%s] Provisioning %d hosts concurrently", mode, scale))
+	names := make([]string, 0, scale)
+	bmhs := make([]metal3api.BareMetalHost, 0, scale)
+	for i := range scale {
+		hostName := fmt.Sprintf("bmh-%s-%04d", mode, i)
+		bmh := newFakeIPABMH(ctx, cl, namespace, hostName, i, systems[i], imageSpec)
+		Expect(cl.Create(ctx, &bmh)).To(Succeed(), "Failed to create BMH %s", hostName)
+		*createdBMHs = append(*createdBMHs, bmh)
+		bmhs = append(bmhs, bmh)
+		names = append(names, hostName)
+	}
+
+	roundStart := time.Now()
+	reachedAll, snapshots := waitForHostsReachState(ctx, cl, namespace, names, metal3api.StateProvisioned, roundTimeout)
+	roundDuration := time.Since(roundStart)
+
+	retries := 0
+	durations := make([]time.Duration, 0, len(snapshots))
+	for _, s := range snapshots {
+		if s.ErrorCount > 0 {
+			retries++
+		}
+		if s.ProvisionDuration > 0 {
+			durations = append(durations, s.ProvisionDuration)
+		}
+	}
+	retryRate := 0.0
+	if scale > 0 {
+		retryRate = float64(retries) / float64(scale)
+	}
+	avg, maxDur := avgMaxDuration(durations)
+
+	memMB, err := sampleIronicMemoryMB(ctx, clusterProxy, ironicNamespace)
+	if err != nil {
+		Logf("WARNING: failed to sample Ironic memory: %v", err)
+	}
+
+	result := concurrentRoundResult{
+		Scale:                   scale,
+		BatchDurationSec:        roundDuration.Seconds(),
+		RetryRate:               retryRate,
+		HostsWithRetries:        retries,
+		AvgProvisionDurationSec: avg.Seconds(),
+		MaxProvisionDurationSec: maxDur.Seconds(),
+		IronicMemoryMB:          memMB,
+		TimedOut:                !reachedAll,
+	}
+
+	Logf("=== %s round: %d concurrent hosts, batch duration %.1fs, retry rate %.1f%% (%d/%d), avg provision %.1fs, max provision %.1fs, memory %.1f MiB ===",
+		mode, scale, result.BatchDurationSec, retryRate*percentMultiplier, retries, scale, avg.Seconds(), maxDur.Seconds(), memMB)
+	if data, jsonErr := json.Marshal(result); jsonErr == nil {
+		Logf("  JSON: %s", data)
+	}
+
+	deleteTimeout := defaultRampRoundTimeout
+	if timeouts := e2eConfig.GetIntervals("scalability-fakeipa", "wait-bmh-deleted"); len(timeouts) > 0 {
+		if s, ok := timeouts[0].(string); ok {
+			if d, err := time.ParseDuration(s); err == nil {
+				deleteTimeout = d
+			}
+		}
+	}
+	// Fail the spec rather than return: the caller would otherwise start the
+	// next, larger batch on top of hosts still deprovisioning - reusing their
+	// names and skewing its measurements. This round's result is already
+	// logged above.
+	Expect(cleanupBMHsParallel(ctx, cl, namespace, bmhs, deleteTimeout)).To(Succeed(),
+		"[%s] round at %d hosts did not finish cleaning up", mode, scale)
+
+	return result
 }

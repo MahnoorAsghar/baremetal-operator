@@ -5,7 +5,10 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	metal3api "github.com/metal3-io/baremetal-operator/apis/metal3.io/v1alpha1"
@@ -167,5 +170,84 @@ var _ = Describe("Scalability (FakeIPA)", Serial, Label("scalability", "fakeipa"
 		result := runCumulativeStateRamp(ctx, clusterProxy, "provisioned-scaling-live-iso", namespace.Name, lab, imageSpec, metal3api.StateProvisioned, &createdBMHs)
 		Logf("=== Ceiling for provisioned-state scaling (live-ISO mode): %d hosts clean (degraded at %d: %s) ===",
 			result.MaxCleanScale, result.DegradedAtScale, result.DegradationReason)
+	})
+
+	It("should find the max concurrent provisioning count before retry rate exceeds threshold", func() {
+		// Unlike the cumulative-state tests above, each scale point here is
+		// a fresh batch (created, measured, and cleaned up before the
+		// next), since "at the same time" - not a standing count - is the
+		// variable under test.
+		cfg := loadRampConfig()
+		imageSpec := &metal3api.Image{
+			URL:          e2eConfig.GetVariable("IMAGE_URL"),
+			Checksum:     e2eConfig.GetVariable("IMAGE_CHECKSUM"),
+			ChecksumType: metal3api.MD5,
+		}
+		maxClean := 0
+		for scale := cfg.start; scale <= cfg.maxScale; scale += cfg.step {
+			result := runConcurrentProvisioningRound(ctx, clusterProxy, e2eConfig, "concurrent-retry", namespace.Name, lab, imageSpec, scale, cfg.roundTimeout, &createdBMHs)
+			if result.TimedOut || result.RetryRate >= cfg.retryRateThreshold {
+				var reasons []string
+				if result.TimedOut {
+					reasons = append(reasons, fmt.Sprintf("round timed out after %s", cfg.roundTimeout))
+				}
+				if result.RetryRate >= cfg.retryRateThreshold {
+					reasons = append(reasons, fmt.Sprintf("retry rate %.1f%% >= %.0f%%",
+						result.RetryRate*percentMultiplier, cfg.retryRateThreshold*percentMultiplier))
+				}
+				Logf("=== Ceiling for concurrent provisioning: %d hosts clean, stopped at %d: %s ===",
+					maxClean, scale, strings.Join(reasons, ", "))
+				return
+			}
+			maxClean = scale
+		}
+		Logf("=== Reached configured safety max scale %d without exceeding retry rate threshold ===", cfg.maxScale)
+	})
+
+	It("should plot provisioning time as a function of concurrent host count", func() {
+		// Same round mechanics as the retry-rate test above, but every scale
+		// point is kept and, once the ramp ends (configured max reached,
+		// degradation signal, or a spec failure mid-ramp), rendered as an SVG
+		// line chart of per-host avg/max provisioning time and batch
+		// wall-clock time against concurrent host count, alongside the raw
+		// series as CSV, under artifactFolder/<specName>/.
+		cfg := loadRampConfig()
+		imageSpec := &metal3api.Image{
+			URL:          e2eConfig.GetVariable("IMAGE_URL"),
+			Checksum:     e2eConfig.GetVariable("IMAGE_CHECKSUM"),
+			ChecksumType: metal3api.MD5,
+		}
+		var results []concurrentRoundResult
+		degradedAtScale := 0
+		defer func() {
+			if len(results) == 0 {
+				Logf("WARNING: no provisioning rounds completed; skipping provisioning-time plot")
+				return
+			}
+			svgPath, csvPath, err := writeProvisioningTimePlot(filepath.Join(artifactFolder, specName), results, degradedAtScale)
+			if err != nil {
+				Logf("WARNING: failed to write provisioning-time plot: %v", err)
+				return
+			}
+			Logf("=== Provisioning time vs. concurrent host count plot: %s (data: %s) ===", svgPath, csvPath)
+		}()
+
+		var baselineAvg time.Duration
+		for scale := cfg.start; scale <= cfg.maxScale; scale += cfg.step {
+			result := runConcurrentProvisioningRound(ctx, clusterProxy, e2eConfig, "provisioning-time-plot", namespace.Name, lab, imageSpec, scale, cfg.roundTimeout, &createdBMHs)
+			results = append(results, result)
+			avgDur := time.Duration(result.AvgProvisionDurationSec * float64(time.Second))
+			if scale == cfg.start {
+				baselineAvg = avgDur
+			}
+			degraded := result.TimedOut || result.RetryRate >= cfg.retryRateThreshold ||
+				(baselineAvg > 0 && float64(avgDur) > cfg.timeMultiplier*float64(baselineAvg))
+			if degraded {
+				degradedAtScale = scale
+				Logf("=== Plot data collection stopped at %d hosts (degradation signal) ===", scale)
+				return
+			}
+		}
+		Logf("=== Reached configured safety max scale %d ===", cfg.maxScale)
 	})
 })

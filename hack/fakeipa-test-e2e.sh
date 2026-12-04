@@ -79,7 +79,7 @@ export GINKGO_TIMEOUT="${GINKGO_TIMEOUT:-12h}"
 export GINKGO_POLL_PROGRESS_INTERVAL="${GINKGO_POLL_PROGRESS_INTERVAL:-30m}"
 export GINKGO_FOCUS="${1:-${GINKGO_FOCUS:-Scalability \(FakeIPA\)}}"
 # One folder per run for everything it produces: the suite's artifacts (BMO and
-# Ironic container logs, namespace events, junit report - the Makefile
+# Ironic container logs, namespace events, junit report, plots - the Makefile
 # passes ARTIFACTS to ginkgo and the test binary) plus this script's test log.
 # ARTIFACTS defaults to the Makefile's own default (test/e2e/_artifacts, which
 # is gitignored); set it to collect runs elsewhere. RUN_NAME defaults to a UTC
@@ -100,6 +100,7 @@ export SCALABILITY_FAKEIPA_RAMP_MAX="${SCALABILITY_FAKEIPA_RAMP_MAX:-25}"
 
 export SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT="${SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT:-15m}"
 export SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER="${SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER:-2}"
+export SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD="${SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD:-0.05}"
 
 echo "Running FakeIPA e2e suite with:"
 echo "  E2E_CONF_FILE=${E2E_CONF_FILE}"
@@ -114,6 +115,7 @@ echo "  SCALABILITY_FAKEIPA_RAMP_STEP=${SCALABILITY_FAKEIPA_RAMP_STEP}"
 echo "  SCALABILITY_FAKEIPA_RAMP_MAX=${SCALABILITY_FAKEIPA_RAMP_MAX}"
 echo "  SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT=${SCALABILITY_FAKEIPA_RAMP_ROUND_TIMEOUT}"
 echo "  SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER=${SCALABILITY_FAKEIPA_RAMP_TIME_MULTIPLIER}"
+echo "  SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD=${SCALABILITY_FAKEIPA_RETRY_RATE_THRESHOLD}"
 
 make test-e2e > "${LOG_FILE_NAME}" 2>&1 || {
   echo "=== FakeIPA e2e suite failed ==="
